@@ -1,16 +1,16 @@
 # OpenIDEA Plugin: Discord Presence
 id = "mrboombastic.discord-presence"
 name = "Discord Presence"
-version = "1.1.0"
+version = "1.2.0"
 description = "Shows what you are working on in OpenIDEA (file, language, project, branch) as your Discord activity, through the Discord desktop app on the same computer."
 authors = ["MrBoombastic"]
 homepage = "https://github.com/MrBoombastic/OpenIDEA-DiscordPresence"
 license = "MIT"
-change-notes = "1.1.0 — Privacy mode, hiding of files that may hold secrets, View Repository / custom / Get OpenIDEA buttons, idle modes, tool logos by file name, 153 logos."
+change-notes = "1.2.0 — Status bar menu: pause for an hour, turn off, hide details, reconnect, settings. The branch and repository of the file's own repository in multi-repository projects. Cleared at once when the project closes. A Grant Access button when OpenIDEA blocks the Discord connection. Reasons for each permission. Needs OpenIDEA 0.1.57."
 categories = ["tools", "other"]
 icon = "icons/icon.svg"
 icon-dark = "icons/icon_dark.svg"
-engines.openidea = "^1.4"
+engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
 # Editor events show and update the presence; the schedule notices idleness
 # and a Discord app started after the IDE.
@@ -21,6 +21,7 @@ activation = [
     "on-event:file-saved",
     "on-event:vcs-changed",
     "on-event:settings-changed",
+    "on-event:project-closed",
     "on-schedule:60",
     "on-command:*",
 ]
@@ -42,6 +43,19 @@ required = [
 # The branch in `{branch}`, and the remote for the optional "View Repository" button.
 optional = ["vcs.read"]
 
+# Shown in the permission dialog and in Settings › Plugins (API 1.19).
+[capabilities.reasons]
+"events" = "Updates your Discord activity when you switch, open or save files."
+"storage" = "Remembers when your session started, what is shown and whether you paused it."
+"project.read" = "Reads the project's folder name for {project}; file contents are never read."
+'ipc:\\.\pipe\discord-ipc-*' = "Talks to the Discord app on this computer (Windows) to set your activity."
+"ipc:$XDG_RUNTIME_DIR/discord-ipc-*" = "Talks to the Discord app on this computer (Linux) to set your activity."
+"ipc:$XDG_RUNTIME_DIR/app/com.discordapp.Discord/discord-ipc-*" = "Talks to Discord installed from Flatpak to set your activity."
+"ipc:$XDG_RUNTIME_DIR/snap.discord/discord-ipc-*" = "Talks to Discord installed from Snap to set your activity."
+"ipc:$TMPDIR/discord-ipc-*" = "Talks to the Discord app on this computer (macOS) to set your activity."
+"ipc:/tmp/discord-ipc-*" = "Talks to the Discord app on this computer to set your activity."
+"vcs.read" = "Shows the current branch in {branch} and, if you turn it on, links the git remote in a View Repository button."
+
 [[contributes.commands]]
 id = "toggle"
 title = "Discord Presence: Turn On/Off"
@@ -50,6 +64,28 @@ category = "Discord Presence"
 [[contributes.commands]]
 id = "reconnect"
 title = "Discord Presence: Reconnect"
+category = "Discord Presence"
+
+# The status bar item's menu (API 1.14) runs these.
+[[contributes.commands]]
+id = "pause"
+title = "Discord Presence: Pause for an Hour"
+category = "Discord Presence"
+
+[[contributes.commands]]
+id = "private"
+title = "Discord Presence: Hide/Show Details"
+category = "Discord Presence"
+
+[[contributes.commands]]
+id = "settings"
+title = "Discord Presence: Open Settings"
+category = "Discord Presence"
+
+# The "Grant Access" button of the notice shown when the Discord socket is refused (API 1.19).
+[[contributes.commands]]
+id = "permissions"
+title = "Discord Presence: Open Permissions"
 category = "Discord Presence"
 
 [contributes.settings]

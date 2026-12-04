@@ -10,7 +10,8 @@
 
 use openidea_plugin::host::{self, Connection, storage};
 use openidea_plugin::{
-    Context, Error, Event, Invocation, LogLevel, Plugin, StatusItem, register_plugin,
+    Context, Error, Event, Invocation, LogLevel, NotificationAction, NotificationLevel, Plugin, StatusItem,
+    StatusMenuEntry, register_plugin,
 };
 use serde_json::{Value, json};
 
@@ -48,8 +49,15 @@ const SHOWN: &str = "shown";
 const LAST_SEEN: &str = "last-seen";
 /// The socket that worked last time, tried first.
 const LAST_SOCKET: &str = "socket";
-/// Turned off with the status bar item / Toggle command (until turned on again).
+/// Turned off with the status bar menu / Toggle command: `1` until turned on
+/// again, `until:<unix secs>` for Pause for an Hour.
 const PAUSED: &str = "paused";
+/// Hide Details from the status bar menu: privacy mode without changing Settings.
+const PRIVATE: &str = "private";
+/// The "Grant access" notice was shown (once, until Discord is reached again).
+const DENIED_NOTICE: &str = "denied-notice";
+/// Pause for an Hour, in minutes (the `pause` command's default).
+const PAUSE_MINUTES: u64 = 60;
 
 /// A new session starts after this long without activity.
 const SESSION_GAP_SECS: u64 = 30 * 60;
@@ -57,6 +65,39 @@ const SESSION_GAP_SECS: u64 = 30 * 60;
 const READY_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 /// Don't retry a failed connection more often than this.
 const RETRY_SECS: u64 = 30;
+
+/// Whether the presence is paused from the status bar menu or the Toggle command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    Off,
+    /// Until turned on again.
+    Indefinitely,
+    /// Until this time (unix seconds).
+    Until(u64),
+}
+
+impl Pause {
+    pub fn parse(value: Option<&str>, now: u64) -> Self {
+        match value {
+            None => Self::Off,
+            Some(v) => match v.strip_prefix("until:").and_then(|t| t.parse::<u64>().ok()) {
+                Some(t) if t <= now => Self::Off,
+                Some(t) => Self::Until(t),
+                None => Self::Indefinitely,
+            },
+        }
+    }
+
+    /// The stored state; an expired pause is removed.
+    fn read() -> Self {
+        let stored = storage::get(PAUSED).ok().flatten();
+        let pause = Self::parse(stored.as_deref(), now_secs());
+        if pause == Self::Off && stored.is_some() {
+            let _ = storage::delete(PAUSED);
+        }
+        pause
+    }
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -135,6 +176,8 @@ pub struct Settings {
     pub custom_button_label: String,
     pub custom_button_url: String,
     pub status_bar: bool,
+    /// Hide Details is on (privacy mode from the status bar menu, not Settings).
+    pub quick_privacy: bool,
 }
 
 impl Default for Settings {
@@ -158,6 +201,7 @@ impl Default for Settings {
             custom_button_label: "".into(),
             custom_button_url: "".into(),
             status_bar: true,
+            quick_privacy: false,
         }
     }
 }
@@ -202,9 +246,9 @@ impl Settings {
     pub fn read() -> Self {
         let d = Self::default();
         let s = |key: &str, default: &String| host::setting_string(key).unwrap_or_else(|| default.clone());
+        let quick_privacy = storage::get(PRIVATE).ok().flatten().is_some();
         Self {
-            enabled: host::setting_bool("enabled").unwrap_or(d.enabled)
-                && storage::get(PAUSED).ok().flatten().is_none(),
+            enabled: host::setting_bool("enabled").unwrap_or(d.enabled) && Pause::read() == Pause::Off,
             details: s("details", &d.details),
             state: s("state", &d.state),
             idle_details: s("idleDetails", &d.idle_details),
@@ -215,13 +259,14 @@ impl Settings {
             idle_action: s("idleAction", &d.idle_action),
             idle_text: s("idleText", &d.idle_text),
             reset_timer_on_return: host::setting_bool("resetTimerOnReturn").unwrap_or(d.reset_timer_on_return),
-            privacy_mode: host::setting_bool("privacyMode").unwrap_or(d.privacy_mode),
+            privacy_mode: host::setting_bool("privacyMode").unwrap_or(d.privacy_mode) || quick_privacy,
             hide_sensitive_files: host::setting_bool("hideSensitiveFiles").unwrap_or(d.hide_sensitive_files),
             repository_button: host::setting_bool("repositoryButton").unwrap_or(d.repository_button),
             openidea_button: host::setting_bool("openideaButton").unwrap_or(d.openidea_button),
             custom_button_label: s("customButtonLabel", &d.custom_button_label),
             custom_button_url: s("customButtonUrl", &d.custom_button_url),
             status_bar: host::setting_bool("statusBar").unwrap_or(d.status_bar),
+            quick_privacy,
         }
     }
 }
@@ -550,6 +595,7 @@ impl DiscordPresence {
             };
             conn.write(&encode(OP_HANDSHAKE, &json!({ "v": 1, "client_id": client_id })))?;
             let _ = storage::set(LAST_SOCKET, &name);
+            let _ = storage::delete(DENIED_NOTICE);
             self.conn = Some(conn);
             self.inbox.clear();
             self.ready = false;
@@ -695,6 +741,9 @@ impl DiscordPresence {
             self.last_error = None;
             if let Err(e) = self.connect(CLIENT_ID) {
                 host::log(LogLevel::Warn, &format!("can't connect to Discord: {e}"));
+                if matches!(e, Error::Denied(_)) {
+                    Self::notify_denied();
+                }
                 self.retry_after = now_secs() + RETRY_SECS;
                 self.last_error = Some(e.to_string());
                 return;
@@ -707,6 +756,21 @@ impl DiscordPresence {
             self.retry_after = now_secs() + RETRY_SECS;
             self.last_error = Some(e.to_string());
         }
+    }
+
+    /// Once: OpenIDEA refused the Discord socket, with a button to the
+    /// plugin's permissions (API 1.19) where the user can allow it.
+    fn notify_denied() {
+        if storage::get(DENIED_NOTICE).ok().flatten().is_some() {
+            return;
+        }
+        let _ = storage::set(DENIED_NOTICE, "1");
+        let _ = host::notify_with_actions(
+            NotificationLevel::Warning,
+            "Discord Presence can't reach Discord",
+            "OpenIDEA hasn't allowed the plugin to connect to the Discord app on this computer.",
+            &[NotificationAction::new("Grant Access", "permissions")],
+        );
     }
 
     fn clear(&mut self) {
@@ -723,10 +787,22 @@ impl DiscordPresence {
         let language = editor.as_ref().map(|e| e.language());
         let project = ctx.project();
         let root = project.as_ref().and_then(|p| p.root().ok());
-        let branch = project.as_ref().and_then(|p| p.vcs_status().ok().flatten()).and_then(|s| s.branch);
+        // The repository owning the file (API 1.16): in a project with several
+        // repositories it is the file's own, not the one at the project root.
+        let owning = project
+            .as_ref()
+            .zip(path.as_deref())
+            .and_then(|(p, path)| p.vcs_repository_at(path).ok().flatten());
+        let branch = match &owning {
+            Some(r) => r.branch.clone(),
+            None => project.as_ref().and_then(|p| p.vcs_status().ok().flatten()).and_then(|s| s.branch),
+        };
         // Only asked for when the button is on: nothing else needs it.
         let repo = (settings.repository_button && !settings.privacy_mode)
-            .then(|| project.as_ref().and_then(|p| p.vcs_remotes().ok()))
+            .then(|| match &owning {
+                Some(r) => Some(r.remotes.clone()),
+                None => project.as_ref().and_then(|p| p.vcs_remotes().ok()),
+            })
             .flatten()
             .and_then(|remotes| {
                 let origin = remotes.iter().find(|(name, _)| name == "origin").or(remotes.first());
@@ -780,18 +856,26 @@ impl DiscordPresence {
             host::remove_status_item(STATUS_ITEM);
             return;
         }
+        let pause = Pause::read();
+        let showing =
+            self.conn.is_some() && self.last_error.is_none() && self.sent.as_ref().is_some_and(|v| !v.is_null());
         let (text, tooltip) = if !settings.enabled {
-            ("Discord: off", "Discord Presence is turned off. Click to turn it on.".to_owned())
-        } else if self.conn.is_some() && self.last_error.is_none() && self.sent.as_ref().is_some_and(|v| !v.is_null()) {
-            ("Discord", "Showing your activity on Discord. Click to turn it off.".to_owned())
+            let why = match pause {
+                Pause::Until(t) => format!("Discord Presence is paused for {} more min.", minutes_left(t)),
+                _ => "Discord Presence is turned off.".into(),
+            };
+            ("Discord: off", why)
+        } else if showing {
+            ("Discord", "Showing your activity on Discord.".to_owned())
         } else {
             let why = self.last_error.clone().unwrap_or_else(|| "Not connected".into());
-            ("Discord: –", format!("{why}. Click to turn Discord Presence off."))
+            ("Discord: –", format!("{why}."))
         };
-        host::set_status_item(
-            STATUS_ITEM,
-            &StatusItem { text: text.into(), tooltip: Some(tooltip), command: Some("toggle".into()) },
-        );
+        let item = StatusItem { text: text.into(), tooltip: Some(tooltip.clone()), command: Some("toggle".into()) };
+        // API 1.14: a click opens the menu instead of running `toggle`.
+        if host::set_status_item_menu(STATUS_ITEM, &item, &status_menu(settings, pause, &tooltip)).is_err() {
+            host::set_status_item(STATUS_ITEM, &item);
+        }
     }
 
     /// The snapshot shown last (kept across idle reclaim).
@@ -885,6 +969,36 @@ impl DiscordPresence {
         }
         self.publish(a);
     }
+}
+
+fn minutes_left(until: u64) -> u64 {
+    until.saturating_sub(now_secs()).div_ceil(60).max(1)
+}
+
+/// The status bar item's menu: quick pause and privacy, Reconnect, Settings.
+pub fn status_menu(settings: &Settings, pause: Pause, status: &str) -> Vec<StatusMenuEntry> {
+    let mut menu = vec![StatusMenuEntry::Header(status.trim_end_matches('.').to_owned())];
+    match pause {
+        Pause::Off if settings.enabled => {
+            menu.push(StatusMenuEntry::action("Pause for an Hour", "pause").with_argument(PAUSE_MINUTES.to_string()));
+            menu.push(StatusMenuEntry::action("Turn Off", "toggle").with_description("Until you turn it back on"));
+        }
+        Pause::Off => {}
+        _ => menu.push(StatusMenuEntry::action("Turn On", "toggle")),
+    }
+    if settings.quick_privacy {
+        menu.push(
+            StatusMenuEntry::action("Show Details", "private").with_description("File, project and branch names"),
+        );
+    } else if settings.privacy_mode {
+        menu.push(StatusMenuEntry::action("Privacy Mode Is On in Settings", "settings"));
+    } else {
+        menu.push(StatusMenuEntry::action("Hide Details", "private").with_description("Show only the language"));
+    }
+    menu.push(StatusMenuEntry::Separator);
+    menu.push(StatusMenuEntry::action("Reconnect", "reconnect"));
+    menu.push(StatusMenuEntry::action("Settings…", "settings"));
+    menu
 }
 
 /// The art asset of a language (OpenIDEA language id), if the application has one.
@@ -1273,17 +1387,35 @@ impl Plugin for DiscordPresence {
         self.clear();
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "toggle" => {
-                if storage::get(PAUSED)?.is_some() {
-                    storage::delete(PAUSED)?;
-                } else {
+                if Pause::read() == Pause::Off {
                     storage::set(PAUSED, "1")?;
+                } else {
+                    storage::delete(PAUSED)?;
                 }
                 self.refresh(ctx, None, Trigger::Switch);
                 Ok(None)
             }
+            "pause" => {
+                let minutes = arg.and_then(|a| a.trim().parse::<u64>().ok()).filter(|m| *m > 0).unwrap_or(PAUSE_MINUTES);
+                storage::set(PAUSED, &format!("until:{}", now_secs() + minutes * 60))?;
+                self.refresh(ctx, None, Trigger::Switch);
+                Ok(None)
+            }
+            "private" => {
+                if storage::get(PRIVATE)?.is_some() {
+                    storage::delete(PRIVATE)?;
+                } else {
+                    storage::set(PRIVATE, "1")?;
+                }
+                self.sent = None;
+                self.refresh(ctx, None, Trigger::Switch);
+                Ok(None)
+            }
+            "settings" => host::open_settings(None).map(|_| None),
+            "permissions" => host::open_permissions().map(|_| None),
             "reconnect" => {
                 self.disconnect();
                 self.retry_after = 0;
@@ -1326,6 +1458,13 @@ impl Plugin for DiscordPresence {
                     raise(Trigger::Touch);
                 }
                 Event::VcsChanged(_) => raise(Trigger::Touch),
+                // API 1.18: clear at once when the window shown closes, not on the next timer.
+                Event::ProjectClosed(root) => {
+                    if self.shown().and_then(|s| s.root).as_ref() == Some(root) {
+                        self.set_shown(None);
+                        self.clear();
+                    }
+                }
                 Event::Other { kind, .. } if kind == "settings-changed" => raise(Trigger::Settings),
                 _ => {}
             }
@@ -1437,6 +1576,106 @@ mod tests {
         assert!(p.conn.is_none());
         assert!(p.last_error.as_deref().unwrap().contains("ipc:"), "{:?}", p.last_error);
         assert_eq!(h.status_items()["discord"].text, "Discord: –");
+        // Once, with a button to the plugin's permissions.
+        p.retry_after = 0;
+        p.handle_events(&[Event::EditorFocused(None)], &h.invocation());
+        let notices = h.notifications_with_actions();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].actions[0].command, "permissions");
+        p.run_command("permissions", &h.invocation(), None).unwrap();
+        assert_eq!(h.opened_permissions(), 1);
+    }
+
+    fn menu_labels(h: &MockHost) -> Vec<String> {
+        h.status_menu("discord")
+            .into_iter()
+            .filter_map(|e| match e {
+                StatusMenuEntry::Action { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_menu_pauses_and_hides_details() {
+        let h = host();
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/src/main.rs", "rust", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        assert_eq!(menu_labels(&h), ["Pause for an Hour", "Turn Off", "Hide Details", "Reconnect", "Settings…"]);
+        // Hide Details: privacy mode without touching Settings.
+        p.run_command("private", &h.invocation(), None).unwrap();
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing a Rust file");
+        assert!(menu_labels(&h).contains(&"Show Details".to_owned()));
+        p.run_command("private", &h.invocation(), None).unwrap();
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing main.rs");
+        // Pause for an hour: cleared, then back once it has passed.
+        p.run_command("pause", &h.invocation(), Some("60")).unwrap();
+        assert!(p.conn.is_none());
+        assert_eq!(h.status_items()["discord"].text, "Discord: off");
+        assert!(h.status_items()["discord"].tooltip.as_deref().unwrap().contains("60 more min"));
+        assert_eq!(menu_labels(&h)[0], "Turn On");
+        storage::set(PAUSED, &format!("until:{}", now_secs() - 1)).unwrap();
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing main.rs");
+        assert!(!h.storage().contains_key(PAUSED));
+        // Settings.
+        p.run_command("settings", &h.invocation(), None).unwrap();
+        assert_eq!(h.opened_settings(), [None]);
+    }
+
+    #[test]
+    fn pause_values() {
+        assert_eq!(Pause::parse(None, 100), Pause::Off);
+        assert_eq!(Pause::parse(Some("1"), 100), Pause::Indefinitely);
+        assert_eq!(Pause::parse(Some("until:200"), 100), Pause::Until(200));
+        assert_eq!(Pause::parse(Some("until:50"), 100), Pause::Off);
+    }
+
+    #[test]
+    fn closing_the_project_clears_at_once() {
+        let h = host();
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/src/main.rs", "rust", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        assert!(p.conn.is_some());
+        // Another project closing changes nothing.
+        p.handle_events(&[Event::ProjectClosed("/other".into())], &h.invocation());
+        assert!(p.conn.is_some());
+        p.handle_events(&[Event::ProjectClosed("/project".into())], &h.invocation());
+        assert!(p.conn.is_none());
+        assert!(!h.storage().contains_key(SHOWN));
+    }
+
+    #[test]
+    fn branch_of_the_files_own_repository() {
+        use openidea_plugin::RepositoryInfo;
+        let h = host();
+        h.set_vcs_status(Some(openidea_plugin::RepositoryStatus {
+            root: "/project".into(),
+            branch: Some("main".into()),
+            ..Default::default()
+        }));
+        h.set_vcs_repositories(vec![
+            RepositoryInfo { root: "/project".into(), branch: Some("main".into()), ..Default::default() },
+            RepositoryInfo {
+                root: "/project/libs/engine".into(),
+                branch: Some("feature/fast".into()),
+                remotes: vec![("origin".into(), "git@github.com:acme/engine.git".into())],
+                ..Default::default()
+            },
+        ]);
+        h.set_setting("state", "\"on {branch}\"");
+        h.set_setting("repositoryButton", "true");
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/libs/engine/src/lib.rs", "rust", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/libs/engine/src/lib.rs".into()))], &h.invocation());
+        let a = p.sent.clone().unwrap();
+        assert_eq!(a["state"], "on feature/fast");
+        assert_eq!(a["buttons"][0]["url"], "https://github.com/acme/engine");
+        h.open_editor("/project/README.md", "markdown", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/README.md".into()))], &h.invocation());
+        assert_eq!(p.sent.as_ref().unwrap()["state"], "on main");
     }
 
     #[test]

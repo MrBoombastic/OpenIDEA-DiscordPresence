@@ -97,7 +97,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
-source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.40#37c2a6048eea89d4f6db645622612358b643862b"
+source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.57#ceb020857a729c4d337ac8f400b4f7cf0a7d517f"
 dependencies = [
  "serde",
  "serde_json",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-mrboombastic-discord-presence"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "openidea-plugin",
  "serde_json",
