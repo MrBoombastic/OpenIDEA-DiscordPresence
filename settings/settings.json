@@ -105,11 +105,6 @@
       "title": "Custom button link",
       "description": "An https:// address.",
       "default": ""
-    },
-    "statusBar": {
-      "type": "boolean",
-      "title": "Status bar item",
-      "default": true
     }
   }
 }

@@ -14,6 +14,7 @@ use openidea_plugin::{
     StatusMenuEntry, register_plugin,
 };
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 /// The Discord application ("OpenIDEA"): its name is what Discord shows after
 /// "Playing", and its Rich Presence art assets are the image keys below.
@@ -61,8 +62,25 @@ const PAUSE_MINUTES: u64 = 60;
 
 /// A new session starts after this long without activity.
 const SESSION_GAP_SECS: u64 = 30 * 60;
-/// How long a new connection waits for READY.
-const READY_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// How long a new connection waits for READY, across timer wake-ups.
+const READY_WAIT: Duration = Duration::from_secs(25);
+/// How long one event or command may wait on Discord. OpenIDEA stops a call
+/// after 5 s and counts that as a crash, and the git calls before it (a
+/// large repository) take their share, so waiting stops well before.
+const CALL_BUDGET: Duration = Duration::from_millis(3000);
+/// The most one call waits for READY or for an answer before leaving the
+/// rest to [`TIMER_SERVICE`].
+const WAIT_SLICE: Duration = Duration::from_millis(1200);
+/// Timer (API 1.21): read what Discord sent since (READY, answers) and send
+/// what is still waiting, instead of blocking an event until it arrives.
+const TIMER_SERVICE: &str = "service";
+/// Timer: connect in a call of its own when the event's budget is used up.
+const TIMER_RECONNECT: &str = "connect";
+const SERVICE_MS: u32 = 1000;
+/// Service rounds without an answer before waiting for the next event.
+const MAX_SERVICE_ROUNDS: u32 = 30;
+/// Timer (API 1.21): the end of Pause for an Hour, to show the activity again on time.
+const TIMER_PAUSE_END: &str = "pause-end";
 /// Don't retry a failed connection more often than this.
 const RETRY_SECS: u64 = 30;
 
@@ -175,7 +193,6 @@ pub struct Settings {
     pub openidea_button: bool,
     pub custom_button_label: String,
     pub custom_button_url: String,
-    pub status_bar: bool,
     /// Hide Details is on (privacy mode from the status bar menu, not Settings).
     pub quick_privacy: bool,
 }
@@ -200,7 +217,6 @@ impl Default for Settings {
             openidea_button: true,
             custom_button_label: "".into(),
             custom_button_url: "".into(),
-            status_bar: true,
             quick_privacy: false,
         }
     }
@@ -265,7 +281,6 @@ impl Settings {
             openidea_button: host::setting_bool("openideaButton").unwrap_or(d.openidea_button),
             custom_button_label: s("customButtonLabel", &d.custom_button_label),
             custom_button_url: s("customButtonUrl", &d.custom_button_url),
-            status_bar: host::setting_bool("statusBar").unwrap_or(d.status_bar),
             quick_privacy,
         }
     }
@@ -554,6 +569,12 @@ pub struct DiscordPresence {
     /// Nonce of the SET_ACTIVITY not answered yet.
     awaiting: Option<String>,
     closed_reason: Option<String>,
+    /// When the running event or command started, for [`CALL_BUDGET`].
+    call_started: Option<Instant>,
+    /// When the handshake was sent, for [`READY_WAIT`].
+    connecting_since: Option<Instant>,
+    /// Service timer rounds since the last answer from Discord.
+    service_rounds: u32,
 }
 
 /// What caused a refresh.
@@ -585,6 +606,9 @@ impl DiscordPresence {
         }
         let mut last_err = Error::NotFound("Discord is not running".into());
         for name in candidates {
+            if self.left() < Duration::from_millis(500) {
+                break;
+            }
             let conn = match host::ipc_connect(&name) {
                 Ok(c) => c,
                 Err(e @ Error::Denied(_)) => {
@@ -601,23 +625,22 @@ impl DiscordPresence {
             self.ready = false;
             self.awaiting = None;
             self.sent = None;
+            self.connecting_since = Some(Instant::now());
+            self.service_rounds = 0;
             return self.wait_ready();
         }
         Err(last_err)
     }
 
-    /// Waits for READY. Discord checks the application id with its API
-    /// first, which can take 10 s or more (Vesktop: seconds to never when
-    /// connections are frequent), so this runs in a task (60 s budget).
-    /// Without READY the connection stays open and a later pump may get it.
+    /// Waits a moment for READY. Discord checks the application id with its
+    /// API first, which can take 10 s or more (Vesktop: seconds to never when
+    /// connections are frequent). Blocking an event for that long gets the
+    /// plugin stopped, so after a short wait the service timer keeps reading
+    /// and sends the activity once READY arrives.
     fn wait_ready(&mut self) -> Result<(), Error> {
-        let started = std::time::Instant::now();
-        let mut task = None;
-        while !self.ready && started.elapsed() < READY_WAIT {
-            if task.is_none() && started.elapsed() > std::time::Duration::from_secs(2) {
-                task = Some(host::begin_task("Connecting to Discord", false));
-            }
-            if !self.pump(500) {
+        let started = Instant::now();
+        while !self.ready && started.elapsed() < WAIT_SLICE && self.left() > Duration::from_millis(300) {
+            if !self.pump(250) {
                 self.disconnect();
                 return Err(Error::Failed(
                     self.closed_reason.take().unwrap_or_else(|| "Discord closed the connection".into()),
@@ -625,9 +648,60 @@ impl DiscordPresence {
             }
         }
         if !self.ready {
-            host::log(LogLevel::Warn, "Discord has not sent READY yet");
+            self.schedule_service();
         }
         Ok(())
+    }
+
+    /// What is left of the running call's [`CALL_BUDGET`].
+    fn left(&self) -> Duration {
+        self.call_started.map_or(CALL_BUDGET, |t| CALL_BUDGET.saturating_sub(t.elapsed()))
+    }
+
+    fn schedule_service(&self) {
+        let _ = host::schedule(TIMER_SERVICE, SERVICE_MS);
+    }
+
+    /// The service timer: reads READY and answers, sends the activity that waited
+    /// for READY, and comes back while something is still outstanding.
+    fn service(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        if !self.pump(200) {
+            host::log(LogLevel::Warn, "Discord connection lost");
+            let reason = self.closed_reason.take().unwrap_or_else(|| "Discord closed the connection".into());
+            self.disconnect();
+            self.retry_after = now_secs() + RETRY_SECS;
+            self.last_error = Some(reason);
+            return;
+        }
+        if !self.ready {
+            if self.connecting_since.is_some_and(|t| t.elapsed() < READY_WAIT) {
+                self.schedule_service();
+            } else {
+                // The connection stays open: a later event or the minute schedule may still get READY.
+                host::log(LogLevel::Warn, "Discord has not sent READY yet");
+                self.last_error = Some("Waiting for Discord to accept the application".into());
+            }
+            return;
+        }
+        self.connecting_since = None;
+        if let Err(e) = self.flush() {
+            host::log(LogLevel::Warn, &format!("Discord connection lost: {e}"));
+            self.disconnect();
+            self.retry_after = now_secs() + RETRY_SECS;
+            self.last_error = Some(e.to_string());
+            return;
+        }
+        if self.awaiting.is_some() {
+            self.service_rounds += 1;
+            if self.service_rounds < MAX_SERVICE_ROUNDS {
+                self.schedule_service();
+            }
+        } else {
+            self.service_rounds = 0;
+        }
     }
 
     fn disconnect(&mut self) {
@@ -638,12 +712,23 @@ impl DiscordPresence {
         self.ready = false;
         self.awaiting = None;
         self.sent = None;
+        self.connecting_since = None;
+        host::cancel_schedule(TIMER_SERVICE);
     }
 
     /// Reads what Discord sent: READY, answers, pings, errors. `false`: closed.
+    /// Waits at most `timeout_ms`, and never past the call's [`CALL_BUDGET`].
     fn pump(&mut self, timeout_ms: u32) -> bool {
+        let timeout_ms = timeout_ms.min(u32::try_from(self.left().as_millis()).unwrap_or(u32::MAX));
         let Some(conn) = &self.conn else { return false };
+        let started = Instant::now();
         match conn.read(64 * 1024, timeout_ms) {
+            // A closed pipe reads as nothing at once instead of after the timeout:
+            // without this, every read of a dead connection "succeeds".
+            Ok(bytes) if bytes.is_empty() && closed_early(timeout_ms, started.elapsed()) => {
+                self.closed_reason = Some("Discord closed the connection".into());
+                return false;
+            }
             Ok(bytes) => self.inbox.extend(bytes),
             Err(_) => return false,
         }
@@ -694,7 +779,8 @@ impl DiscordPresence {
         let frame = json!({ "cmd": "SET_ACTIVITY", "args": args, "nonce": nonce });
         conn.write(&encode(OP_FRAME, &frame))?;
         self.awaiting = Some(nonce);
-        for _ in 0..6 {
+        let started = Instant::now();
+        while started.elapsed() < WAIT_SLICE && self.left() > Duration::from_millis(100) {
             if !self.pump(250) {
                 return Err(Error::Failed("Discord closed the connection".into()));
             }
@@ -702,9 +788,9 @@ impl DiscordPresence {
                 return Ok(());
             }
         }
-        // Answered later (or never); a later pump clears this.
-        host::log(LogLevel::Warn, "Discord hasn't answered SET_ACTIVITY yet");
+        // Answered later (or never): the service timer reads the answer.
         self.last_error = Some("Discord hasn't confirmed the activity yet".into());
+        self.schedule_service();
         Ok(())
     }
 
@@ -720,6 +806,9 @@ impl DiscordPresence {
         }
         if !self.ready {
             self.last_error = Some("Waiting for Discord to accept the application".into());
+            if self.connecting_since.is_some_and(|t| t.elapsed() < READY_WAIT) {
+                self.schedule_service();
+            }
             return Ok(());
         }
         let Some(want) = self.want.clone() else { return Ok(()) };
@@ -736,6 +825,11 @@ impl DiscordPresence {
         self.want = Some(activity.clone());
         if self.conn.is_none() {
             if activity.is_null() || now_secs() < self.retry_after {
+                return;
+            }
+            // Slow git calls used up this call: connect on the timer instead.
+            if self.left() < Duration::from_millis(1500) {
+                let _ = host::schedule(TIMER_RECONNECT, 250);
                 return;
             }
             self.last_error = None;
@@ -789,14 +883,15 @@ impl DiscordPresence {
         let root = project.as_ref().and_then(|p| p.root().ok());
         // The repository owning the file (API 1.16): in a project with several
         // repositories it is the file's own, not the one at the project root.
-        let owning = project
-            .as_ref()
-            .zip(path.as_deref())
-            .and_then(|(p, path)| p.vcs_repository_at(path).ok().flatten());
-        let branch = match &owning {
-            Some(r) => r.branch.clone(),
-            None => project.as_ref().and_then(|p| p.vcs_status().ok().flatten()).and_then(|s| s.branch),
-        };
+        // With no file, the repository at the project root. Not `vcs_status`: it
+        // counts changed files, a full `git status` that takes seconds in a large
+        // repository and got the plugin stopped for running past 5 s.
+        let owning = project.as_ref().and_then(|p| {
+            path.as_deref()
+                .and_then(|f| p.vcs_repository_at(f).ok().flatten())
+                .or_else(|| p.vcs_repository_at(".").ok().flatten())
+        });
+        let branch = owning.as_ref().and_then(|r| r.branch.clone());
         // Only asked for when the button is on: nothing else needs it.
         let repo = (settings.repository_button && !settings.privacy_mode)
             .then(|| match &owning {
@@ -851,11 +946,9 @@ impl DiscordPresence {
         }
     }
 
+    /// The status bar item (declared in plugin.toml with the Discord logo, API
+    /// 1.21; hidden from the status bar's context menu like the built-in widgets).
     fn show_status(&self, settings: &Settings) {
-        if !settings.status_bar {
-            host::remove_status_item(STATUS_ITEM);
-            return;
-        }
         let pause = Pause::read();
         let showing =
             self.conn.is_some() && self.last_error.is_none() && self.sent.as_ref().is_some_and(|v| !v.is_null());
@@ -864,12 +957,12 @@ impl DiscordPresence {
                 Pause::Until(t) => format!("Discord Presence is paused for {} more min.", minutes_left(t)),
                 _ => "Discord Presence is turned off.".into(),
             };
-            ("Discord: off", why)
+            ("off", why)
         } else if showing {
-            ("Discord", "Showing your activity on Discord.".to_owned())
+            ("", "Showing your activity on Discord.".to_owned())
         } else {
             let why = self.last_error.clone().unwrap_or_else(|| "Not connected".into());
-            ("Discord: –", format!("{why}."))
+            ("–", format!("{why}."))
         };
         let item = StatusItem { text: text.into(), tooltip: Some(tooltip.clone()), command: Some("toggle".into()) };
         // API 1.14: a click opens the menu instead of running `toggle`.
@@ -908,6 +1001,10 @@ impl DiscordPresence {
         let settings = Settings::read();
         let now = now_secs();
         if !settings.enabled {
+            // Work during a pause still counts, so it doesn't end as "idle".
+            if matches!(trigger, Trigger::Switch | Trigger::Touch) {
+                let _ = storage::set(LAST_SEEN, &now.to_string());
+            }
             self.clear();
             self.show_status(&settings);
             return;
@@ -969,6 +1066,12 @@ impl DiscordPresence {
         }
         self.publish(a);
     }
+}
+
+/// An empty read that came back well before its timeout: the other end closed
+/// the pipe (the SDK's mock host answers at once, so not in tests).
+fn closed_early(timeout_ms: u32, took: Duration) -> bool {
+    !cfg!(test) && timeout_ms >= 100 && took < Duration::from_millis(u64::from(timeout_ms) / 2)
 }
 
 fn minutes_left(until: u64) -> u64 {
@@ -1384,10 +1487,12 @@ impl Plugin for DiscordPresence {
     }
 
     fn deactivate(&mut self) {
+        self.call_started = Some(Instant::now());
         self.clear();
     }
 
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        self.call_started = Some(Instant::now());
         match id {
             "toggle" => {
                 if Pause::read() == Pause::Off {
@@ -1395,12 +1500,16 @@ impl Plugin for DiscordPresence {
                 } else {
                     storage::delete(PAUSED)?;
                 }
+                host::cancel_schedule(TIMER_PAUSE_END);
                 self.refresh(ctx, None, Trigger::Switch);
                 Ok(None)
             }
             "pause" => {
                 let minutes = arg.and_then(|a| a.trim().parse::<u64>().ok()).filter(|m| *m > 0).unwrap_or(PAUSE_MINUTES);
                 storage::set(PAUSED, &format!("until:{}", now_secs() + minutes * 60))?;
+                // Back on time, not on the next minute schedule (API 1.21; at most a day).
+                let ms = (minutes * 60_000 + 1_000).min(86_400_000);
+                let _ = host::schedule(TIMER_PAUSE_END, u32::try_from(ms).unwrap_or(86_400_000));
                 self.refresh(ctx, None, Trigger::Switch);
                 Ok(None)
             }
@@ -1430,8 +1539,12 @@ impl Plugin for DiscordPresence {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        self.call_started = Some(Instant::now());
         let mut focused: Option<String> = None;
         let mut trigger = Trigger::Timer;
+        // Only the service timer: no need to look at the editor or git.
+        let mut refresh = false;
+        let mut service = false;
         let mut raise = |t: Trigger| {
             let rank = |t: Trigger| match t {
                 Trigger::Switch => 3,
@@ -1444,7 +1557,11 @@ impl Plugin for DiscordPresence {
             }
         };
         for e in events {
+            if !matches!(e, Event::Timer(id) if id == TIMER_SERVICE) {
+                refresh = true;
+            }
             match e {
+                Event::Timer(id) if id == TIMER_SERVICE => service = true,
                 Event::EditorFocused(p) => {
                     focused = p.clone();
                     raise(Trigger::Switch);
@@ -1469,7 +1586,12 @@ impl Plugin for DiscordPresence {
                 _ => {}
             }
         }
-        self.refresh(ctx, focused.as_deref(), trigger);
+        if refresh {
+            self.refresh(ctx, focused.as_deref(), trigger);
+        } else if service {
+            self.service();
+            self.show_status(&Settings::read());
+        }
     }
 }
 
@@ -1565,7 +1687,7 @@ mod tests {
         assert_eq!(sent["state"], "in project");
         assert!(sent["timestamps"]["start"].as_u64().unwrap() > 0);
         assert_eq!(h.storage().get(LAST_SOCKET).map(String::as_str), Some("$XDG_RUNTIME_DIR/discord-ipc-0"));
-        assert_eq!(h.status_items()["discord"].text, "Discord");
+        assert_eq!(h.status_items()["discord"].text, "");
     }
 
     #[test]
@@ -1575,7 +1697,7 @@ mod tests {
         p.handle_events(&[Event::EditorFocused(None)], &h.invocation());
         assert!(p.conn.is_none());
         assert!(p.last_error.as_deref().unwrap().contains("ipc:"), "{:?}", p.last_error);
-        assert_eq!(h.status_items()["discord"].text, "Discord: –");
+        assert_eq!(h.status_items()["discord"].text, "–");
         // Once, with a button to the plugin's permissions.
         p.retry_after = 0;
         p.handle_events(&[Event::EditorFocused(None)], &h.invocation());
@@ -1612,7 +1734,7 @@ mod tests {
         // Pause for an hour: cleared, then back once it has passed.
         p.run_command("pause", &h.invocation(), Some("60")).unwrap();
         assert!(p.conn.is_none());
-        assert_eq!(h.status_items()["discord"].text, "Discord: off");
+        assert_eq!(h.status_items()["discord"].text, "off");
         assert!(h.status_items()["discord"].tooltip.as_deref().unwrap().contains("60 more min"));
         assert_eq!(menu_labels(&h)[0], "Turn On");
         storage::set(PAUSED, &format!("until:{}", now_secs() - 1)).unwrap();
@@ -1754,6 +1876,64 @@ mod tests {
     }
 
     #[test]
+    fn the_service_timer_sends_what_waited_for_ready() {
+        let h = host();
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/src/main.rs", "rust", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        // A new connection whose READY hasn't come: the event doesn't wait for it.
+        p.ready = false;
+        p.sent = None;
+        p.connecting_since = Some(Instant::now());
+        p.flush().unwrap();
+        assert!(p.sent.is_none());
+        assert!(h.timers().contains_key(TIMER_SERVICE), "{:?}", h.timers());
+        // READY arrives before the timer fires: the timer sends the activity.
+        p.inbox = encode(OP_FRAME, &json!({"cmd": "DISPATCH", "evt": "READY", "data": {}}));
+        let timer = h.fire_timer(TIMER_SERVICE).unwrap();
+        p.handle_events(&[timer], &h.invocation());
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing main.rs");
+        assert!(p.connecting_since.is_none());
+    }
+
+    #[test]
+    fn a_call_whose_budget_is_spent_connects_on_a_timer() {
+        let h = host();
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/src/main.rs", "rust", "", &[]);
+        // As if git had taken 4 s of this event.
+        p.call_started = Some(Instant::now() - Duration::from_secs(4));
+        p.refresh(&h.invocation(), Some("/project/src/main.rs"), Trigger::Switch);
+        assert!(p.conn.is_none(), "no connection attempt past the budget");
+        assert!(h.timers().contains_key(TIMER_RECONNECT));
+        // The timer is a call of its own: it connects and sends.
+        let timer = h.fire_timer(TIMER_RECONNECT).unwrap();
+        p.handle_events(&[timer], &h.invocation());
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing main.rs");
+    }
+
+    #[test]
+    fn pause_ends_on_time() {
+        let h = host();
+        let mut p = DiscordPresence::default();
+        h.open_editor("/project/src/main.rs", "rust", "", &[]);
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        p.run_command("pause", &h.invocation(), Some("60")).unwrap();
+        assert_eq!(h.timers().get(TIMER_PAUSE_END), Some(&3_601_000));
+        assert!(p.conn.is_none());
+        // Editing during the pause keeps it from counting as idle afterwards.
+        p.handle_events(&[Event::EditorFocused(Some("/project/src/main.rs".into()))], &h.invocation());
+        storage::set(PAUSED, &format!("until:{}", now_secs() - 1)).unwrap();
+        let timer = h.fire_timer(TIMER_PAUSE_END).unwrap();
+        p.handle_events(&[timer], &h.invocation());
+        assert_eq!(p.sent.as_ref().unwrap()["details"], "Editing main.rs");
+        // Turning it on by hand drops the timer.
+        p.run_command("pause", &h.invocation(), Some("5")).unwrap();
+        p.run_command("toggle", &h.invocation(), None).unwrap();
+        assert!(!h.timers().contains_key(TIMER_PAUSE_END));
+    }
+
+    #[test]
     fn idle_and_disabled_clear_it() {
         let h = host();
         let mut p = DiscordPresence::default();
@@ -1767,7 +1947,7 @@ mod tests {
         assert!(p.conn.is_some(), "back on activity");
         p.run_command("toggle", &h.invocation(), None).unwrap();
         assert!(p.conn.is_none());
-        assert_eq!(h.status_items()["discord"].text, "Discord: off");
+        assert_eq!(h.status_items()["discord"].text, "off");
         p.run_command("toggle", &h.invocation(), None).unwrap();
         assert!(p.conn.is_some(), "on again");
         h.set_setting("enabled", "false");

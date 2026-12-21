@@ -19,10 +19,10 @@ It talks to the Discord desktop app on the same computer through Discord's local
 - **Files that may hold secrets** (`.env`, keys, certificates, keystores, Terraform state, `secrets.*`, anything in `.ssh` or `.aws` …) are shown as "a private file", without their name or logo. On by default.
 - **Buttons**: "View Repository" (from the git remote, as an https link with user names and tokens removed; off by default), one custom button, and "Get OpenIDEA".
 - **When idle**: hide the activity, show "Idle in …" with how long you have been away, or keep the last file. Optionally restart the timer when you come back.
-- **Status bar menu**: click **Discord** to pause for an hour, turn it off, hide details (privacy mode without opening Settings), reconnect or open the settings.
+- **Status bar menu**: click the Discord logo to pause for an hour, turn it off, hide details (privacy mode without opening Settings), reconnect or open the settings. Right-click the status bar to hide the logo.
 - **Several windows**: one presence that follows the window you're working in, cleared as soon as its project closes.
 - **Several repositories in one project**: `{branch}` and "View Repository" come from the repository the file belongs to.
-- **Reliable with slow clients**: waits until Discord has accepted the application, confirms every update and shows problems in the status bar.
+- **Reliable with slow clients**: waits until Discord has accepted the application, confirms every update and shows problems in the status bar, without ever holding up the IDE: what Discord hasn't answered yet is picked up by a timer a second later.
 - **No tracking**: the plugin logs nothing about your files or projects, only content-free warnings when Discord can't be reached.
 
 ## Settings
@@ -45,7 +45,7 @@ Settings › Plugins › Discord Presence:
 | Custom button label / link | empty | A button of your own (`https://` links only). Discord shows at most two buttons. |
 | "Get OpenIDEA" button | on | Links to openidea.sh. |
 
-The **Discord** status bar item opens a menu: **Pause for an Hour**, **Turn Off** / **Turn On**, **Hide Details** / **Show Details**, **Reconnect** and **Settings…**; each is also a command (**Discord Presence: …**). The item's tooltip says what is shown or why it isn't.
+The Discord logo in the status bar opens a menu: **Pause for an Hour**, **Turn Off** / **Turn On**, **Hide Details** / **Show Details**, **Reconnect** and **Settings…**; each is also a command (**Discord Presence: …**). The item's tooltip says what is shown or why it isn't; next to the logo, `off` means turned off or paused and `–` that nothing is shown (the tooltip says why). Pause for an Hour ends on time. To hide the item, right-click the status bar and untick **Discord Presence**.
 
 **Discord Presence: Reconnect** connects again right away (otherwise a failed connection is retried every 30 seconds, for example when Discord starts after the IDE).
 
@@ -69,7 +69,7 @@ OpenIDEA shows these reasons in the permission dialog and in Settings › Plugin
 
 ## Requirements
 
-OpenIDEA with plugin API 1.20 (0.1.57 or later) and the Discord desktop app. Version 1.1.0 works with plugin API 1.4 (0.1.40 or later).
+OpenIDEA with plugin API 1.21 (0.1.58 or later) and the Discord desktop app. Version 1.2.0 works with plugin API 1.20 (0.1.57), version 1.1.0 with plugin API 1.4 (0.1.40 or later).
 
 ## Building
 

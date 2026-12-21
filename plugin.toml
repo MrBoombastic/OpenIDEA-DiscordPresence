@@ -1,19 +1,19 @@
 # OpenIDEA Plugin: Discord Presence
 id = "mrboombastic.discord-presence"
 name = "Discord Presence"
-version = "1.2.0"
+version = "1.3.0"
 description = "Shows what you are working on in OpenIDEA (file, language, project, branch) as your Discord activity, through the Discord desktop app on the same computer."
 authors = ["MrBoombastic"]
 homepage = "https://github.com/MrBoombastic/OpenIDEA-DiscordPresence"
 license = "MIT"
-change-notes = "1.2.0 — Status bar menu: pause for an hour, turn off, hide details, reconnect, settings. The branch and repository of the file's own repository in multi-repository projects. Cleared at once when the project closes. A Grant Access button when OpenIDEA blocks the Discord connection. Reasons for each permission. Needs OpenIDEA 0.1.57."
+change-notes = "1.3.0 — Fixes the plugin being stopped (\"timed out after 5s\") in large repositories and when Discord answers slowly: no event waits on Discord or git for long any more, timers finish the work. Notices at once when Discord closes the connection. Pause for an Hour ends on time. The Discord logo in the status bar (hide it from the status bar's context menu; the Status bar item setting is gone). Needs OpenIDEA 0.1.58."
 categories = ["tools", "other"]
 icon = "icons/icon.svg"
 icon-dark = "icons/icon_dark.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 # Editor events show and update the presence; the schedule notices idleness
-# and a Discord app started after the IDE.
+# and a Discord app started after the IDE. Timers (API 1.21) need no entry.
 activation = [
     "on-startup-finished",
     "on-event:editor-focused",
@@ -87,6 +87,15 @@ category = "Discord Presence"
 id = "permissions"
 title = "Discord Presence: Open Permissions"
 category = "Discord Presence"
+
+# The logo is declared here (API 1.21); the code sets the text, tooltip and menu.
+[[contributes.statusBar]]
+id = "discord"
+icon = "icons/discord.svg"
+iconDark = "icons/discord_dark.svg"
+tooltip = "Discord activity"
+command = "toggle"
+align = "right"
 
 [contributes.settings]
 schema = "settings/settings.json"
